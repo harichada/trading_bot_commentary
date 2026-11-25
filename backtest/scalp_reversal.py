@@ -476,6 +476,7 @@ def replay_symbol_scalp(
         prev_rsi = float(ind.iloc[i - 1]["rsi"]) if i > 0 else rsi
         bb_lower = float(indicators["bb_lower"])
         bb_upper = float(indicators["bb_upper"])
+        vwap     = float(indicators.get("vwap", close_px))
 
         # ADX gate: skip when market is strongly trending (reversals fail in trends)
         if adx > params.adx_max:
@@ -563,6 +564,7 @@ def replay_symbol_scalp(
                     "entry_time": bar_ts,
                     "hold": 0,
                     "entry_indicators": snap,
+                    "signal_type": "reversal",
                 }
 
         # --- Short signal ---
@@ -585,7 +587,47 @@ def replay_symbol_scalp(
                     "entry_time": bar_ts,
                     "hold": 0,
                     "entry_indicators": snap,
+                    "signal_type": "reversal",
                 }
+
+        # --- Momentum long (trend continuation, VWAP as direction filter) ---
+        if (params.momentum_enabled
+                and open_long is None
+                and pending_long is None
+                and long_cd == 0
+                and not long_blocked_by_drop
+                and params.rsi_mom_long_min <= rsi <= params.rsi_mom_long_max
+                and close_px > vwap
+                and vol_ratio >= params.vol_min
+                and adx <= params.adx_max):
+            open_long = {
+                "entry": close_px,
+                "stop": close_px - max(atr * params.atr_stop_mult, close_px * params.min_stop_pct),
+                "target": close_px + atr * params.atr_target_mult,
+                "entry_time": bar_ts,
+                "hold": 0,
+                "entry_indicators": snap,
+                "signal_type": "momentum",
+            }
+
+        # --- Momentum short (trend continuation, VWAP as direction filter) ---
+        if (params.momentum_enabled
+                and open_short is None
+                and pending_short is None
+                and short_cd == 0
+                and params.rsi_mom_short_min <= rsi <= params.rsi_mom_short_max
+                and close_px < vwap
+                and vol_ratio >= params.vol_min
+                and adx <= params.adx_max):
+            open_short = {
+                "entry": close_px,
+                "stop": close_px + max(atr * params.atr_stop_mult, close_px * params.min_stop_pct),
+                "target": close_px - atr * params.atr_target_mult,
+                "entry_time": bar_ts,
+                "hold": 0,
+                "entry_indicators": snap,
+                "signal_type": "momentum",
+            }
 
     # Final EOD flush — only when the last bar is at or after actual market
     # close (15:55 ET).  During live/shadow replay the last bar is the most

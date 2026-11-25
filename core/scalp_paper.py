@@ -207,8 +207,32 @@ class ScalpPaperEngine:
             return None
 
     def _refresh_symbols(self) -> None:
-        """Replace active symbol list with today's top movers from screener."""
+        """Set active symbol list for today — runs screener once per calendar day.
+
+        On restart the result is reloaded from a date-keyed JSON file so intraday
+        restarts don't swap to a different screener snapshot.
+        """
         from core.scalp_shadow import EXCLUDED_SYMBOLS
+        today = _today_et()
+        cache_path = _REPO_ROOT / "data" / f"scalp_paper_symbols_{today}.json"
+
+        # Reload from today's cache if the bot restarts mid-day.
+        if cache_path.exists():
+            try:
+                cached = json.loads(cache_path.read_text())
+                if cached.get("date") == today and cached.get("symbols"):
+                    self.symbols = cached["symbols"]
+                    self._symbol_sides = cached.get("sides", {})
+                    for sym in self.symbols:
+                        if sym not in self._state:
+                            self._state[sym] = _SymState()
+                    logger.info("scalp_paper screener: reloaded %d symbols from cache "
+                                "(date=%s)", len(self.symbols), today)
+                    return
+            except Exception as exc:
+                logger.warning("scalp_paper symbol cache read failed: %s", exc)
+
+        # First run of the day — hit the screener and save.
         try:
             from core.scalp_screener import select_symbols
             scored = [s for s in select_symbols(top_n=max(len(self._universe), 15))
@@ -219,6 +243,15 @@ class ScalpPaperEngine:
                         self._state[s.symbol] = _SymState()
                 self.symbols = [s.symbol for s in scored]
                 self._symbol_sides = {s.symbol: stock_sides(s.move_pct) for s in scored}
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    cache_path.write_text(json.dumps({
+                        "date":    today,
+                        "symbols": self.symbols,
+                        "sides":   self._symbol_sides,
+                    }))
+                except Exception:
+                    pass
                 logger.info("scalp_paper screener: %d symbols → %s",
                             len(self.symbols),
                             [(s.symbol, self._symbol_sides[s.symbol]) for s in scored[:4]])
