@@ -83,6 +83,17 @@ class ScalpParams:
     # percentage below the RTH session open. 0 = disabled.
     # E.g. 1.5 → skip longs once stock is down >1.5% from open (falling-knife filter).
     from_open_drop_max: float = 0.0
+    # Momentum (trend-continuation) signal — fires when price holds above/below VWAP
+    # with RSI in the mid-zone, trading WITH the intraday trend rather than fading it.
+    # Disabled by default; enable once backtested.
+    momentum_enabled: bool = False
+    # RSI window for momentum longs: [min, max].  Stocks in strong uptrend typically
+    # sit in 50-70; below 50 = trend stalling; above 70 = approaching reversal zone.
+    rsi_mom_long_min: float = 52.0
+    rsi_mom_long_max: float = 68.0
+    # RSI window for momentum shorts: [min, max].  Downtrend zone 32-48.
+    rsi_mom_short_min: float = 32.0
+    rsi_mom_short_max: float = 48.0
 
 
 def _fetch_today_live(symbol: str) -> pd.DataFrame:

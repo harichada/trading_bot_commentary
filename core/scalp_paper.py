@@ -45,7 +45,7 @@ NDJSON_PATH = _REPO_ROOT / "data" / "paper_scalp_reversal.ndjson"
 _REQUIRED_IND = {
     "rsi", "macd", "macd_signal", "bb_lower", "bb_middle",
     "bb_upper", "atr", "adx", "sma_20", "sma_50",
-    "volume_ratio", "high_20", "low_20",
+    "volume_ratio", "high_20", "low_20", "vwap",
 }
 
 
@@ -419,6 +419,7 @@ class ScalpPaperEngine:
         prev_rsi  = float(ind.iloc[bar_pos - 1]["rsi"]) if bar_pos > 0 else rsi
         bb_lower  = float(ind_row["bb_lower"])
         bb_upper  = float(ind_row["bb_upper"])
+        vwap      = float(ind_row["vwap"]) if "vwap" in ind_row.index else close_px
 
         if adx > params.adx_max:
             return
@@ -453,7 +454,7 @@ class ScalpPaperEngine:
         _allow_long  = params.sides in ("both", "long_only")  and _sym_sides in ("both", "long_only")
         _allow_short = params.sides in ("both", "short_only") and _sym_sides in ("both", "short_only")
 
-        # ── long signal ───────────────────────────────────────────────────
+        # ── reversal long ─────────────────────────────────────────────────
         if (_allow_long
                 and state.long_cd == 0
                 and not long_blocked
@@ -463,9 +464,10 @@ class ScalpPaperEngine:
                 and is_rev_long and rsi_turn_long):
             eff_slot = self._gate_slot(symbol, "long", hist_df, ind)
             if eff_slot > 0:
-                self._enter(symbol, "long", close_px, atr, bar_ts, today, eff_slot)
+                self._enter(symbol, "long", close_px, atr, bar_ts, today, eff_slot,
+                            signal_type="reversal")
 
-        # ── short signal ──────────────────────────────────────────────────
+        # ── reversal short ────────────────────────────────────────────────
         elif (_allow_short
                 and state.short_cd == 0
                 and rsi > params.rsi_short_thresh
@@ -474,7 +476,36 @@ class ScalpPaperEngine:
                 and is_rev_short and rsi_turn_short):
             eff_slot = self._gate_slot(symbol, "short", hist_df, ind)
             if eff_slot > 0:
-                self._enter(symbol, "short", close_px, atr, bar_ts, today, eff_slot)
+                self._enter(symbol, "short", close_px, atr, bar_ts, today, eff_slot,
+                            signal_type="reversal")
+
+        # ── momentum long (trend continuation) ───────────────────────────
+        # Fire when price holds above VWAP with RSI in the trending zone (50-68).
+        # Uses VWAP as direction filter instead of the screener direction gate,
+        # so gap-up stocks (short_only) can still receive momentum longs.
+        elif (params.momentum_enabled
+                and state.long_cd == 0
+                and not long_blocked
+                and params.rsi_mom_long_min <= rsi <= params.rsi_mom_long_max
+                and close_px > vwap
+                and vol_ratio >= params.vol_min
+                and adx <= params.adx_max):
+            eff_slot = self._gate_slot(symbol, "long", hist_df, ind)
+            if eff_slot > 0:
+                self._enter(symbol, "long", close_px, atr, bar_ts, today, eff_slot,
+                            signal_type="momentum")
+
+        # ── momentum short (trend continuation) ──────────────────────────
+        elif (params.momentum_enabled
+                and state.short_cd == 0
+                and params.rsi_mom_short_min <= rsi <= params.rsi_mom_short_max
+                and close_px < vwap
+                and vol_ratio >= params.vol_min
+                and adx <= params.adx_max):
+            eff_slot = self._gate_slot(symbol, "short", hist_df, ind)
+            if eff_slot > 0:
+                self._enter(symbol, "short", close_px, atr, bar_ts, today, eff_slot,
+                            signal_type="momentum")
 
     def _gate_slot(self, symbol: str, side: str,
                    hist_df: "pd.DataFrame | None", ind: "pd.DataFrame") -> int:
@@ -532,6 +563,7 @@ class ScalpPaperEngine:
         bar_ts: Any,
         today: str,
         slot_size: int | None = None,
+        signal_type: str = "reversal",
     ) -> None:
         from alpaca.trading.requests import MarketOrderRequest
         from alpaca.trading.enums import OrderSide, TimeInForce
@@ -577,20 +609,21 @@ class ScalpPaperEngine:
                            symbol, entry_px)
 
         self._open[symbol] = {
-            "side":       side,
-            "entry_px":   round(fill_px, 4),
-            "stop_px":    round(stop_px, 4),
-            "target_px":  round(target_px, 4),
-            "entry_time": _iso(bar_ts),
-            "qty":        shares,
-            "hold":       0,
-            "order_id":   order_id,
-            "slot_size":  effective_slot,
+            "side":        side,
+            "entry_px":    round(fill_px, 4),
+            "stop_px":     round(stop_px, 4),
+            "target_px":   round(target_px, 4),
+            "entry_time":  _iso(bar_ts),
+            "qty":         shares,
+            "hold":        0,
+            "order_id":    order_id,
+            "slot_size":   effective_slot,
+            "signal_type": signal_type,
         }
         caution = " [CAUTION 50%]" if effective_slot < self.slot_size else ""
         logger.info(
-            "scalp_paper ENTER %s %s qty=%d entry=%.4f stop=%.4f target=%.4f%s",
-            symbol, side, shares, fill_px, stop_px, target_px, caution,
+            "scalp_paper ENTER %s %s [%s] qty=%d entry=%.4f stop=%.4f target=%.4f%s",
+            symbol, side, signal_type, shares, fill_px, stop_px, target_px, caution,
         )
 
     def _close(
@@ -628,6 +661,7 @@ class ScalpPaperEngine:
             "date":        today,
             "symbol":      symbol,
             "side":        pos["side"],
+            "signal_type": pos.get("signal_type", "reversal"),
             "entry_time":  pos["entry_time"],
             "exit_time":   _iso(bar_ts),
             "entry_px":    round(entry, 4),

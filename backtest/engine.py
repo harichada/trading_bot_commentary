@@ -79,6 +79,16 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     ind["high_20"] = high.rolling(20).max().shift(1)
     ind["low_20"] = low.rolling(20).min().shift(1)
     ind["volume_ratio"] = volume / (volume.rolling(20).mean() + 1e-10)
+    # VWAP — resets at the start of each calendar day (intraday anchor).
+    typical = (high + low + close) / 3
+    if hasattr(df.index, "tz_convert"):
+        dates = df.index.tz_convert("America/New_York").date
+    else:
+        dates = pd.to_datetime(df.index).dt.date
+    date_ser = pd.Series(dates, index=df.index)
+    cum_tp_vol = (typical * volume).groupby(date_ser).cumsum()
+    cum_vol    = volume.groupby(date_ser).cumsum()
+    ind["vwap"] = cum_tp_vol / (cum_vol + 1e-10)
     # v-oversold-v2-bt-indicators-2026-05-19: scalar `prev_low` for v2's
     # Gate C bar-structure check. `lows_50` (a 50-bar array) is added
     # per-bar inside replay_symbol since it can't live in a flat DataFrame.
