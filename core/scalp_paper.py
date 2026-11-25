@@ -284,6 +284,13 @@ class ScalpPaperEngine:
                 df = load_bars(symbol, days=5, dsn=self.dsn)
                 if df.empty or len(df) < 51:
                     continue
+                # Drop the current open bar — Postgres writes it before it closes,
+                # so its volume is 0 and volume_ratio comes out 0, blocking all entries.
+                now_utc = pd.Timestamp.now(tz="UTC")
+                while not df.empty and (now_utc - df.index[-1]).total_seconds() < 62:
+                    df = df.iloc[:-1]
+                if df.empty or len(df) < 51:
+                    continue
                 if _bar_date(df.index[-1]) != today:
                     continue
                 self._process_symbol(symbol, df, today)
@@ -502,6 +509,20 @@ class ScalpPaperEngine:
 
     # ── order submission ──────────────────────────────────────────────────
 
+    def _poll_fill(self, order_id: str, timeout: float = 5.0) -> float | None:
+        """Poll Alpaca until the order is filled; return filled_avg_price or None."""
+        import time as _time
+        deadline = _time.monotonic() + timeout
+        while _time.monotonic() < deadline:
+            try:
+                o = self._client.get_order_by_id(order_id)
+                if o.status.value in ("filled", "partially_filled") and o.filled_avg_price:
+                    return float(o.filled_avg_price)
+            except Exception:
+                pass
+            _time.sleep(0.25)
+        return None
+
     def _enter(
         self,
         symbol: str,
@@ -537,9 +558,27 @@ class ScalpPaperEngine:
             return
 
         self._pending.discard(symbol)
+
+        # Reconcile to actual fill price — market orders fill in <1s on paper.
+        # Using bar close as fallback if poll times out.
+        actual_fill = self._poll_fill(order_id, timeout=5.0)
+        if actual_fill:
+            fill_px   = actual_fill
+            stop_px   = (fill_px - atr * self.params.atr_stop_mult  if side == "long"
+                         else fill_px + atr * self.params.atr_stop_mult)
+            target_px = (fill_px + atr * self.params.atr_target_mult if side == "long"
+                         else fill_px - atr * self.params.atr_target_mult)
+            slippage  = fill_px - entry_px
+            logger.info("scalp_paper FILL %s actual=%.4f bar_close=%.4f slip=%.4f",
+                        symbol, fill_px, entry_px, slippage)
+        else:
+            fill_px = entry_px
+            logger.warning("scalp_paper FILL %s poll timed out, using bar close %.4f",
+                           symbol, entry_px)
+
         self._open[symbol] = {
             "side":       side,
-            "entry_px":   round(entry_px, 4),
+            "entry_px":   round(fill_px, 4),
             "stop_px":    round(stop_px, 4),
             "target_px":  round(target_px, 4),
             "entry_time": _iso(bar_ts),
@@ -551,7 +590,7 @@ class ScalpPaperEngine:
         caution = " [CAUTION 50%]" if effective_slot < self.slot_size else ""
         logger.info(
             "scalp_paper ENTER %s %s qty=%d entry=%.4f stop=%.4f target=%.4f%s",
-            symbol, side, shares, entry_px, stop_px, target_px, caution,
+            symbol, side, shares, fill_px, stop_px, target_px, caution,
         )
 
     def _close(
@@ -563,16 +602,28 @@ class ScalpPaperEngine:
         bar_ts: Any,
         today: str,
     ) -> None:
+        close_order_id: str | None = None
         try:
-            self._client.close_position(symbol)
+            close_order = self._client.close_position(symbol)
+            close_order_id = str(close_order.id) if close_order else None
         except Exception as exc:
             logger.error("scalp_paper EXIT FAILED %s: %s", symbol, exc)
 
+        # Reconcile exit to actual fill price
+        if close_order_id:
+            actual_exit = self._poll_fill(close_order_id, timeout=5.0)
+            if actual_exit:
+                logger.info("scalp_paper EXIT_FILL %s actual=%.4f bar=%.4f slip=%.4f",
+                            symbol, actual_exit, exit_px, actual_exit - exit_px)
+                exit_px = actual_exit
+
         entry     = pos["entry_px"]
         pos_slot  = pos.get("slot_size", self.slot_size)
+        qty       = pos.get("qty", max(1, int(pos_slot / entry)))
+        # P&L from actual shares × actual prices (not slot-based estimate)
         ret       = ((exit_px - entry) / entry if pos["side"] == "long"
                      else (entry - exit_px) / entry) * 100.0
-        dollar    = ret / 100.0 * pos_slot
+        dollar    = (exit_px - entry) * qty if pos["side"] == "long" else (entry - exit_px) * qty
         record = {
             "date":        today,
             "symbol":      symbol,
