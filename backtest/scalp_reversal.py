@@ -83,6 +83,16 @@ class ScalpParams:
     # percentage below the RTH session open. 0 = disabled.
     # E.g. 1.5 → skip longs once stock is down >1.5% from open (falling-knife filter).
     from_open_drop_max: float = 0.0
+    # Stricter RSI threshold for gap-up stocks (direction_gate short_only).
+    # Gap-up stocks in a true uptrend keep RSI elevated all day; requiring a
+    # higher extreme (e.g. 68) avoids fading moves that are just continuation.
+    # 0 = disabled (use rsi_short_thresh for all stocks).
+    rsi_short_thresh_gapper: float = 68.0
+    # Same logic for gap-down stocks (long_only): require deeper oversold level.
+    rsi_long_thresh_gapper: float = 32.0
+    # Daily loss kill switch: stop opening new positions once total day P&L
+    # across all symbols falls below this (negative) value. 0 = disabled.
+    daily_loss_limit_usd: float = -500.0
     # Momentum (trend-continuation) signal — fires when price holds above/below VWAP
     # with RSI in the mid-zone, trading WITH the intraday trend rather than fading it.
     # Disabled by default; enable once backtested.

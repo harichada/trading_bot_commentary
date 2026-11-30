@@ -109,6 +109,7 @@ class ScalpPaperEngine:
         self._caution_syms:    set[str]         = set()   # tier-1: gate required + half size
         self.loss_caution_usd: float            = 150.0
         self.loss_block_usd:   float            = 300.0
+        self._day_killed:      bool             = False   # daily kill switch
         # Per-symbol direction gate: "long_only" | "short_only" | "both"
         self._symbol_sides: dict[str, str] = {}
 
@@ -266,11 +267,32 @@ class ScalpPaperEngine:
         self._today_trades = []
         self._last_ts.clear()
         self._pending.clear()
-        self._refresh_symbols()
+        self._refresh_symbols()  # may load from cache; also loads persisted day state below
         self._consec_losses  = {s: 0 for s in self.symbols}
         self._blocked_today  = set()
         self._daily_pnl      = {s: 0.0 for s in self.symbols}
         self._caution_syms   = set()
+        self._day_killed     = False
+
+        # Reload intraday loss/block state from the symbol cache (survives restarts).
+        cache_path = _REPO_ROOT / "data" / f"scalp_paper_symbols_{date}.json"
+        if cache_path.exists():
+            try:
+                cached = json.loads(cache_path.read_text())
+                if cached.get("date") == date:
+                    for sym, pnl in (cached.get("daily_pnl") or {}).items():
+                        self._daily_pnl[sym] = float(pnl)
+                    self._blocked_today = set(cached.get("blocked_today") or [])
+                    self._caution_syms  = set(cached.get("caution_syms") or [])
+                    self._consec_losses.update(cached.get("consec_losses") or {})
+                    self._day_killed    = bool(cached.get("day_killed", False))
+                    if self._blocked_today or self._day_killed:
+                        logger.info("scalp_paper restored day state: blocked=%s killed=%s pnl=%s",
+                                    sorted(self._blocked_today), self._day_killed,
+                                    {s: round(v,2) for s, v in self._daily_pnl.items() if v})
+            except Exception as exc:
+                logger.warning("scalp_paper day state reload failed: %s", exc)
+
         for s in self._state.values():
             s.day_bar_count = 0
             s.rth_open = None
@@ -305,11 +327,43 @@ class ScalpPaperEngine:
         else:
             self._consec_losses[symbol] = 0
 
+        self._persist_day_state()
+
     # ── tick ──────────────────────────────────────────────────────────────
+
+    def _persist_day_state(self) -> None:
+        """Write daily loss/block state into today's symbol cache so restarts resume it."""
+        today = _today_et()
+        cache_path = _REPO_ROOT / "data" / f"scalp_paper_symbols_{today}.json"
+        if not cache_path.exists():
+            return
+        try:
+            cached = json.loads(cache_path.read_text())
+            cached["daily_pnl"]     = self._daily_pnl
+            cached["blocked_today"] = list(self._blocked_today)
+            cached["caution_syms"]  = list(self._caution_syms)
+            cached["consec_losses"] = self._consec_losses
+            cached["day_killed"]    = self._day_killed
+            cache_path.write_text(json.dumps(cached))
+        except Exception as exc:
+            logger.debug("scalp_paper state persist failed: %s", exc)
 
     def _tick(self) -> None:
         self._just_closed.clear()
         today = _today_et()
+
+        # Daily kill switch: halt all new entries if total loss exceeds limit.
+        limit = self.params.daily_loss_limit_usd
+        if limit < 0 and not self._day_killed:
+            total_day_pnl = sum(self._daily_pnl.values())
+            if total_day_pnl <= limit:
+                self._day_killed = True
+                self._persist_day_state()
+                logger.warning("scalp_paper DAILY KILL SWITCH — total P&L $%.2f <= limit $%.2f, "
+                               "no new entries for the rest of today", total_day_pnl, limit)
+        if self._day_killed:
+            return
+
         for symbol in self.symbols:
             if symbol in self._blocked_today:
                 continue
@@ -487,11 +541,22 @@ class ScalpPaperEngine:
         _allow_long  = params.sides in ("both", "long_only")  and _sym_sides in ("both", "long_only")
         _allow_short = params.sides in ("both", "short_only") and _sym_sides in ("both", "short_only")
 
+        # Stricter RSI thresholds for gappers: gap-up stocks stay RSI-elevated all day,
+        # so RSI>60 is usually continuation — require RSI>68 (genuine exhaustion only).
+        _rsi_short_thresh = (params.rsi_short_thresh_gapper
+                             if params.rsi_short_thresh_gapper > 0
+                             and _sym_sides == "short_only"
+                             else params.rsi_short_thresh)
+        _rsi_long_thresh  = (params.rsi_long_thresh_gapper
+                             if params.rsi_long_thresh_gapper > 0
+                             and _sym_sides == "long_only"
+                             else params.rsi_long_thresh)
+
         # ── reversal long ─────────────────────────────────────────────────
         if (_allow_long
                 and state.long_cd == 0
                 and not long_blocked
-                and rsi < params.rsi_long_thresh
+                and rsi < _rsi_long_thresh
                 and bb_long_cond
                 and vol_ratio >= params.vol_min
                 and is_rev_long and rsi_turn_long):
@@ -503,7 +568,7 @@ class ScalpPaperEngine:
         # ── reversal short ────────────────────────────────────────────────
         elif (_allow_short
                 and state.short_cd == 0
-                and rsi > params.rsi_short_thresh
+                and rsi > _rsi_short_thresh
                 and bb_short_cond
                 and vol_ratio >= params.vol_min
                 and is_rev_short and rsi_turn_short):
