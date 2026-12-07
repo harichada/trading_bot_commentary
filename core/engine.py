@@ -120,6 +120,9 @@ class TradingEngineWithCommentary:
         self.mode = mode
         self.connection_manager = connection_manager  # Store connection manager for broadcasting
         self.schwab_client = None
+        # v-schwab-auth-monitor-2026-12-07: auth health + in-place token
+        # reload for schwab_client (core/schwab_auth_monitor.py).
+        self.schwab_auth = None
         self.data_provider = None
         self.positions = {}
         
@@ -2938,7 +2941,17 @@ class TradingEngineWithCommentary:
             await self._update_and_track_real_positions()
             
             # Get Schwab positions for removal check
-            schwab_positions = await self.get_schwab_positions()
+            # v-schwab-auth-monitor-2026-12-07: None = the fetch FAILED
+            # (dead token, timeout, non-200), which says nothing about what
+            # the account holds. Sweeping on it closed every tracked position
+            # as external_close with invented P&L, so skip the sweep.
+            schwab_positions = await self._fetch_schwab_positions()
+            if schwab_positions is None:
+                logger.warning(
+                    "position_sweep skipped: Schwab positions fetch failed — "
+                    "keeping %d tracked position(s) unchanged", len(self.positions)
+                )
+                return
             schwab_symbols = {pos['symbol'] for pos in schwab_positions}
             
             # Remove positions that no longer exist in Schwab
@@ -3469,7 +3482,12 @@ class TradingEngineWithCommentary:
             if getattr(pos, "mode", "simulation") == "live" and self.schwab_client:
                 # Verify with broker
                 try:
-                    schwab_positions = await self.get_schwab_positions()
+                    # v-schwab-auth-monitor-2026-12-07: a FAILED fetch is not
+                    # "broker is flat" — raise into the handler below (ZOMBIE,
+                    # operator review) instead of confirming a close unseen.
+                    schwab_positions = await self._fetch_schwab_positions()
+                    if schwab_positions is None:
+                        raise RuntimeError("schwab positions fetch failed")
                     still_held = next((p for p in schwab_positions if p.get("symbol") == sym), None)
                     if still_held is None:
                         # Schwab no longer holds it — close DID complete
@@ -4592,7 +4610,22 @@ class TradingEngineWithCommentary:
                         Config().SCHWAB_API_KEY,
                         Config().SCHWAB_APP_SECRET
                     )
-                    
+
+                    # v-schwab-auth-monitor-2026-12-07: installed before the
+                    # test call below so a token that is already dead at
+                    # startup is recorded too. install() never raises.
+                    try:
+                        from core.schwab_auth_monitor import SchwabAuthMonitor
+                        self.schwab_auth = SchwabAuthMonitor(
+                            self.schwab_client, Path(Config().SCHWAB_TOKEN_PATH)
+                        )
+                        self.schwab_auth.install()
+                    except Exception as _auth_exc:
+                        self.schwab_auth = None
+                        logger.warning(
+                            "schwab_auth monitor unavailable: %s", type(_auth_exc).__name__
+                        )
+
                     # Test if token is valid
                     response_hash = self.schwab_client.get_account_numbers()
                     response = self.schwab_client.get_accounts()
@@ -10731,9 +10764,22 @@ class TradingEngineWithCommentary:
     # Add these methods inside the TradingEngineWithCommentary class:
 
     async def get_schwab_positions(self) -> List[Dict]:
-        """Get real positions from Schwab account"""
+        """Get real positions from Schwab account ([] when unavailable).
+
+        Callers that must tell "flat" from "the fetch failed" use
+        `_fetch_schwab_positions` instead.
+        """
+        return (await self._fetch_schwab_positions()) or []
+
+    async def _fetch_schwab_positions(self) -> Optional[List[Dict]]:
+        """Real positions from Schwab, or None when they could not be fetched.
+
+        v-schwab-auth-monitor-2026-12-07: None (no client/account, an
+        exception, or a non-200 answer) means UNKNOWN; [] means the broker
+        answered and the account is flat.
+        """
         if not self.schwab_client or not self.account_id:
-            return []
+            return None
         
         try:
             response = await broker_call(
@@ -10828,6 +10874,10 @@ class TradingEngineWithCommentary:
                     # ))
                 
                 return schwab_positions
+
+            logger.error(
+                "Error fetching Schwab positions: HTTP %s", response.status_code
+            )
                 
         except Exception as e:
             logger.error(f"Error fetching Schwab positions: {e}")
@@ -10840,7 +10890,7 @@ class TradingEngineWithCommentary:
                 importance=7
             ))
         
-        return []
+        return None
 
     async def _update_and_track_real_positions(self):
         """Update and track real positions from Schwab account.

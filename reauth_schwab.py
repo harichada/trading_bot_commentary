@@ -67,7 +67,10 @@ def main() -> int:
     if resp.status_code == 200:
         print(f"\n✅ Token written to {token_path} and verified "
               f"(get_account_numbers HTTP 200).")
-        print("Token is valid for 7 days. Restart the bot to pick it up.")
+        print("Token is valid for 7 days. A running bot loads it on its own "
+              "at its next failed Schwab call; POST /api/schwab/reload-token "
+              "loads it now. Check /api/status: if schwab_connected stays "
+              "false (the bot STARTED with a dead token), restart the bot.")
         return 0
 
     print(

@@ -17,6 +17,9 @@
 #        the state an operator needs to hear about.
 #        `"entries_paused": true` (daily-loss circuit, pause_entries) is healthy;
 #        `"circuit_halted": true` (legacy daily-loss halt) is logged, never restarted.
+#        `"schwab_auth_failed": true` (Schwab rejected the refresh token) is
+#        logged as OPERATOR ACTION REQUIRED, never restarted — a restart
+#        cannot fix an expired token.
 #   2. Two consecutive failures (state kept across cron runs) and fewer than
 #      MAX_RESTARTS_PER_DAY restarts today  ->  restart:
 #        TERM the bot, wait 20 s, KILL if still alive;
@@ -205,6 +208,15 @@ check_health() {
         echo "mode_not_live http=$code mode=${mode:-?}"
         return 0
     fi
+    # v-schwab-auth-monitor-2026-12-07: the engine is up but Schwab rejected
+    # the refresh token (2026-12-07 07:20-09:08 ET: two hours of "health ok"
+    # while every Schwab call failed). Not a crash — see the main block.
+    if json_true schwab_auth_failed "$body"; then
+        local since
+        since="$(json_str schwab_auth_failed_since "$body")"
+        echo "schwab_auth_failed http=$code mode=${mode:-?} since=${since:-?}"
+        return 0
+    fi
     # v-daily-loss-pause-entries-2026-11-05: entries paused by the daily-loss
     # circuit is a healthy state (all loops running, only NEW entries held).
     if json_true entries_paused "$body"; then
@@ -374,6 +386,17 @@ if [[ "$REASON" == "circuit_halted" ]]; then
         "not a crash, no restart (risk.daily_loss_action=halt)."\
         "OPERATOR ACTION REQUIRED to resume; set risk.daily_loss_action:"\
         "pause_entries to keep loops alive on a trip"
+    FAIL_COUNT=0
+    save_state
+    exit 0
+fi
+
+if [[ "$REASON" == "schwab_auth_failed" ]]; then
+    # A restart cannot fix an expired token and would burn the restart
+    # budget; the bot loads a re-issued token by itself.
+    log "Schwab token REJECTED ($DETAIL) — engine running but every Schwab"\
+        "call fails. OPERATOR ACTION REQUIRED: run reauth_schwab.py (the bot"\
+        "loads the new token automatically, no restart)"
     FAIL_COUNT=0
     save_state
     exit 0

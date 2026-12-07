@@ -26,6 +26,15 @@ logger = logging.getLogger("TradingBot")
 _REFRESH_TOKEN_DAYS = 7
 
 
+def refresh_expiry(creation_ts: float) -> datetime:
+    """When the refresh token created at `creation_ts` (epoch seconds) expires.
+
+    v-schwab-auth-monitor-2026-12-07: the one place the 7-day rule lives,
+    shared by the startup check below and `/api/status`.
+    """
+    return datetime.fromtimestamp(creation_ts) + timedelta(days=_REFRESH_TOKEN_DAYS)
+
+
 def check_token_health(token_path: Path) -> Optional[timedelta]:
     """Return remaining lifetime of the Schwab refresh token, or None
     if the token file is missing or malformed.
@@ -54,8 +63,7 @@ def check_token_health(token_path: Path) -> Optional[timedelta]:
         )
         return None
 
-    created = datetime.fromtimestamp(creation_ts)
-    expiry = created + timedelta(days=_REFRESH_TOKEN_DAYS)
+    expiry = refresh_expiry(creation_ts)
     remaining = expiry - datetime.now()
 
     hours = remaining.total_seconds() / 3600

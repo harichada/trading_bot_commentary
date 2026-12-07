@@ -112,6 +112,11 @@ from api.scalp_paper_api import register as _register_scalp_paper
 _register_scalp_paper(app)
 from api.scalp_live_api import register as _register_scalp_live
 _register_scalp_live(app)
+# v-schwab-auth-monitor-2026-12-07: POST /api/schwab/reload-token + the
+# schwab_* fields of /api/status. Implementation in api/schwab_auth_api.py.
+from api.schwab_auth_api import register as _register_schwab_auth
+from api.schwab_auth_api import status_fields as _schwab_auth_status_fields
+_register_schwab_auth(app)
 
 # Global instances
 trading_engine = None
@@ -1110,7 +1115,10 @@ async def get_bot_status():
         "bot_running": trading_engine.is_running if trading_engine else False,
         "mode": trading_engine.mode.value if trading_engine else "not_started",
         "positions_count": len(trading_engine.positions) if trading_engine else 0,
-        "schwab_connected": trading_engine.schwab_client is not None if trading_engine else False,
+        # v-schwab-auth-monitor-2026-12-07: schwab_connected is now false
+        # when the token is dead (it used to mean "a client object exists");
+        # schwab_auth_failed is what scripts/bot_watchdog.sh alerts on.
+        **_schwab_auth_status_fields(trading_engine),
         "uptime": str(datetime.now() - trading_engine.start_time) if trading_engine and hasattr(trading_engine, 'start_time') else "0:00:00",
         # v-daily-loss-pause-entries-2026-11-05: daily-loss circuit state.
         # entries_paused=True is a deliberate, healthy state (loops running,
